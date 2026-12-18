@@ -6,7 +6,7 @@
     "scripts": {
         "dev": "next dev",
         "dev:alt": "next dev --webpack",
-        "build": "next build --webpack",
+        "build": "if [ \"$VERCEL_ENV\" = production ]; then payload migrate; fi && next build --webpack",
         "start": "next start",
         "types": "payload generate:types && payload generate:importmap",
         "seed": "tsx --env-file=.env scripts/seed.ts",
