@@ -5,8 +5,13 @@ export const Projects: CollectionConfig = {
     admin: {
         useAsTitle: "title",
     },
+    versions: {
+        drafts: true,
+    },
     access: {
-        read: () => true,
+        // Admins see drafts; anonymous visitors only see published docs.
+        read: ({ req }) =>
+            req.user ? true : { _status: { equals: "published" } },
     },
     fields: [
         {
