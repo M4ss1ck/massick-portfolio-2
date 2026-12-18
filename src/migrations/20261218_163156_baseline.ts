@@ -1,6 +1,72 @@
 import { MigrateUpArgs, MigrateDownArgs, sql } from '@payloadcms/db-postgres'
 
+/**
+ * Baseline of the schema that production already had (it was created by an old
+ * schema push). The guard below makes this migration safe everywhere:
+ *  - empty database: creates the full schema;
+ *  - every baseline table already exists (production): does nothing, so
+ *    `payload migrate` just records it as run, no manual SQL needed;
+ *  - only some tables exist: throws before changing anything, which fails the
+ *    deploy and leaves the database untouched.
+ */
+const BASELINE_TABLES = [
+  'users_sessions',
+  'users',
+  'media',
+  'tags',
+  'projects',
+  'projects_locales',
+  'projects_rels',
+  'forms_blocks_checkbox',
+  'forms_blocks_checkbox_locales',
+  'forms_blocks_country',
+  'forms_blocks_country_locales',
+  'forms_blocks_email',
+  'forms_blocks_email_locales',
+  'forms_blocks_message',
+  'forms_blocks_message_locales',
+  'forms_blocks_number',
+  'forms_blocks_number_locales',
+  'forms_blocks_select_options',
+  'forms_blocks_select_options_locales',
+  'forms_blocks_select',
+  'forms_blocks_select_locales',
+  'forms_blocks_state',
+  'forms_blocks_state_locales',
+  'forms_blocks_text',
+  'forms_blocks_text_locales',
+  'forms_blocks_textarea',
+  'forms_blocks_textarea_locales',
+  'forms_emails',
+  'forms_emails_locales',
+  'forms',
+  'forms_locales',
+  'form_submissions_submission_data',
+  'form_submissions',
+  'payload_kv',
+  'payload_locked_documents',
+  'payload_locked_documents_rels',
+  'payload_preferences',
+  'payload_preferences_rels',
+]
+
 export async function up({ db, payload, req }: MigrateUpArgs): Promise<void> {
+  const { rows } = await db.execute(
+    sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`,
+  )
+  const existing = new Set(rows.map((row) => String(row.table_name)))
+  const present = BASELINE_TABLES.filter((table) => existing.has(table))
+  if (present.length === BASELINE_TABLES.length) {
+    payload.logger.info('Baseline schema already present, skipping.')
+    return
+  }
+  if (present.length > 0) {
+    const missing = BASELINE_TABLES.filter((table) => !existing.has(table))
+    throw new Error(
+      `Baseline schema is partially present. Missing tables: ${missing.join(', ')}. Refusing to touch the database.`,
+    )
+  }
+
   await db.execute(sql`
    CREATE TYPE "public"."_locales" AS ENUM('en', 'es');
   CREATE TYPE "public"."enum_forms_confirmation_type" AS ENUM('message', 'redirect');
