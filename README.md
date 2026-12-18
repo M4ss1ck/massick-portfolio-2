@@ -41,6 +41,21 @@ bun dev
 
 Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
 
+## Adding a project
+
+Create a bilingual project draft from a GitHub repo:
+
+```bash
+pnpm add-project https://github.com/owner/repo --en en.md --es es.md --dry-run
+# review the plan, then run the same command without --dry-run
+```
+
+`--en <file.md>` and `--es <file.md>` are required. Optional flags: `--en-title`, `--es-title`, `--en-description`, `--es-description`, `--demo`, `--tag` (repeatable), `--cover`, `--favorite`, `--date`, `--related` (repeatable), `--force`.
+
+Set `GITHUB_TOKEN` in `.env` to raise the GitHub API limit; unauthenticated requests are limited to 60 per hour.
+
+The command creates a **draft**. Review it and publish it from `/admin`; the command prints the draft's admin URL. Run with `--dry-run` first to see the plan without writing anything.
+
 ## Deploy on Vercel
 
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
