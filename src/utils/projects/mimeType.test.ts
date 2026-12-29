@@ -28,32 +28,11 @@ describe("detectMimeType", () => {
         expect(detectMimeType(header)).toBe("image/webp");
     });
 
-    it("uses magic bytes over a misleading extension", () => {
+    it("returns undefined for anything else", () => {
+        expect(detectMimeType(bytes(1, 2, 3))).toBeUndefined();
+        expect(detectMimeType(bytes())).toBeUndefined();
         expect(
-            detectMimeType(
-                bytes(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a),
-                "cover.jpg",
-            ),
-        ).toBe("image/png");
-    });
-
-    it("falls back to the extension when bytes are not recognized", () => {
-        expect(detectMimeType(bytes(1, 2, 3), "cover.PNG")).toBe("image/png");
-        expect(detectMimeType(bytes(1, 2, 3), "cover.jpg")).toBe("image/jpeg");
-        expect(detectMimeType(bytes(1, 2, 3), "cover.jpeg")).toBe("image/jpeg");
-        expect(detectMimeType(bytes(1, 2, 3), "cover.gif")).toBe("image/gif");
-        expect(detectMimeType(bytes(1, 2, 3), "cover.webp")).toBe("image/webp");
-    });
-
-    it("throws when neither bytes nor extension identify the type", () => {
-        expect(() => detectMimeType(bytes(1, 2, 3))).toThrow(
-            /Could not detect image type/,
-        );
-        expect(() => detectMimeType(bytes(1, 2, 3), "cover.bmp")).toThrow(
-            /Could not detect image type/,
-        );
-        expect(() => detectMimeType(bytes(1, 2, 3), "cover")).toThrow(
-            /Could not detect image type/,
-        );
+            detectMimeType(new TextEncoder().encode("<svg></svg>")),
+        ).toBeUndefined();
     });
 });

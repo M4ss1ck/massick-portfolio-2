@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import {
     convertMarkdownToLexical,
@@ -6,7 +5,9 @@ import {
 } from "@payloadcms/richtext-lexical";
 import type { SerializedEditorState } from "@payloadcms/richtext-lexical/lexical";
 import type { Payload } from "payload";
+import sharp from "sharp";
 import type { Project } from "@/payload-types";
+import { ProjectDraftError } from "./errors";
 import { fetchRepoMetadata } from "./github";
 import { detectMimeType } from "./mimeType";
 import { parseRepoUrl } from "./parseRepoUrl";
@@ -19,7 +20,7 @@ export type ProjectDraftInput = {
     es: { title?: string; description?: string; markdown: string };
     demo?: string;
     tags?: string[];
-    coverImagePath?: string;
+    cover?: { data: Buffer; filename: string };
     isFavorite?: boolean;
     publishedDate?: string;
     relatedProjectIds?: number[];
@@ -45,7 +46,12 @@ export type ProjectDraftPlan = {
         create: string[];
     };
     cover:
-        | { source: "file"; path: string }
+        | {
+              source: "upload";
+              data: Buffer;
+              mimetype: string;
+              filename: string;
+          }
         | { source: "github-og"; url: string };
 };
 
@@ -57,6 +63,7 @@ export type ProjectDraftResult = {
 
 export type ProjectDraftDeps = {
     fetch?: typeof fetch;
+    serverUrl?: string;
     convertMarkdown?: (
         payload: Payload,
         markdown: string,
@@ -93,6 +100,59 @@ const githubCoverFilename = (coverUrl: string, mimetype: string): string => {
     return `${owner}-${repo}-cover${extension}`;
 };
 
+const planUploadedCover = async (
+    cover: NonNullable<ProjectDraftInput["cover"]>,
+): Promise<ProjectDraftPlan["cover"]> => {
+    const mimetype = detectMimeType(cover.data);
+    const readable = await sharp(cover.data)
+        .metadata()
+        .then(() => true, () => false);
+    if (!mimetype || !readable) {
+        throw new ProjectDraftError(
+            "unsupported_media_type",
+            `"cover" must be a readable PNG, JPEG, GIF or WebP image`,
+        );
+    }
+    const basename = path.parse(cover.filename).name || "cover";
+    return {
+        source: "upload",
+        data: cover.data,
+        mimetype,
+        filename: `${basename}${EXTENSION_BY_MIME[mimetype]}`,
+    };
+};
+
+const downloadCover = async (
+    fetchFn: typeof fetch,
+    url: string,
+): Promise<{ data: Buffer; mimetype: string; filename: string }> => {
+    let data: Buffer;
+    try {
+        const response = await fetchFn(url, {
+            signal: AbortSignal.timeout(15_000),
+        });
+        if (!response.ok) {
+            throw new Error(`status ${response.status}`);
+        }
+        data = Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new ProjectDraftError(
+            "upstream_failure",
+            `Failed to download cover image from ${url}: ${reason}`,
+        );
+    }
+
+    const mimetype = detectMimeType(data);
+    if (!mimetype) {
+        throw new ProjectDraftError(
+            "upstream_failure",
+            `GitHub did not return an image for ${url}`,
+        );
+    }
+    return { data, mimetype, filename: githubCoverFilename(url, mimetype) };
+};
+
 export const planProjectDraft = async (
     payload: Payload,
     input: ProjectDraftInput,
@@ -100,18 +160,54 @@ export const planProjectDraft = async (
 ): Promise<ProjectDraftPlan> => {
     const { owner, repo, url } = parseRepoUrl(input.repoUrl);
 
-    const duplicates = await payload.find({
-        collection: "projects",
-        where: { url: { equals: url } },
-        draft: true,
-        overrideAccess: true,
-    });
+    const relatedProjectIds = input.relatedProjectIds ?? [];
+    const [duplicates, existingTags, related] = await Promise.all([
+        payload.find({
+            collection: "projects",
+            where: { url: { equals: url } },
+            depth: 0,
+            draft: true,
+            overrideAccess: true,
+        }),
+        payload.find({
+            collection: "tags",
+            pagination: false,
+        }),
+        relatedProjectIds.length > 0
+            ? payload.find({
+                  collection: "projects",
+                  where: { id: { in: relatedProjectIds } },
+                  depth: 0,
+                  draft: true,
+                  overrideAccess: true,
+                  pagination: false,
+              })
+            : { docs: [] },
+    ]);
     if (duplicates.docs.length > 0 && !input.force) {
-        const existingIds = duplicates.docs.map((doc) => doc.id).join(", ");
-        throw new Error(
-            `A project with url "${url}" already exists (id: ${existingIds}). Pass force to create a duplicate.`,
+        const existingIds = duplicates.docs.map((doc) => doc.id);
+        throw new ProjectDraftError(
+            "duplicate_project",
+            `A project with url "${url}" already exists (id: ${existingIds.join(", ")}). Pass force to create a duplicate.`,
+            { existingIds },
         );
     }
+
+    const foundIds = new Set(related.docs.map((doc) => doc.id));
+    const missingIds = relatedProjectIds.filter((id) => !foundIds.has(id));
+    if (missingIds.length > 0) {
+        throw new ProjectDraftError(
+            "invalid_request",
+            `Related projects not found: ${missingIds.join(", ")}`,
+        );
+    }
+
+    const cover: ProjectDraftPlan["cover"] = input.cover
+        ? await planUploadedCover(input.cover)
+        : {
+              source: "github-og",
+              url: `https://opengraph.githubassets.com/1/${owner}/${repo}`,
+          };
 
     const fetchFn = deps?.fetch ?? fetch;
     const metadata = await fetchRepoMetadata(
@@ -122,10 +218,6 @@ export const planProjectDraft = async (
     );
 
     const fallbackTitle = repoNameToTitle(metadata.name);
-    const existingTags = await payload.find({
-        collection: "tags",
-        pagination: false,
-    });
     const tags = matchTags(
         [...metadata.topics, ...(input.tags ?? [])],
         existingTags.docs,
@@ -134,13 +226,6 @@ export const planProjectDraft = async (
     const convertMarkdown = deps?.convertMarkdown ?? defaultConvertMarkdown;
     const enContent = await convertMarkdown(payload, input.en.markdown);
     const esContent = await convertMarkdown(payload, input.es.markdown);
-
-    const cover: ProjectDraftPlan["cover"] = input.coverImagePath
-        ? { source: "file", path: input.coverImagePath }
-        : {
-              source: "github-og",
-              url: `https://opengraph.githubassets.com/1/${owner}/${repo}`,
-          };
 
     return {
         url,
@@ -157,11 +242,40 @@ export const planProjectDraft = async (
         demo: input.demo ?? (metadata.homepage || undefined),
         publishedDate: input.publishedDate ?? (metadata.created_at || undefined),
         isFavorite: input.isFavorite ?? false,
-        relatedProjectIds: input.relatedProjectIds ?? [],
+        relatedProjectIds,
         tags,
         cover,
     };
 };
+
+const countBlocks = (
+    content: SerializedEditorState,
+): Record<string, number> => {
+    const counts: Record<string, number> = {};
+    for (const { type } of content.root.children) {
+        counts[type] = (counts[type] ?? 0) + 1;
+    }
+    return counts;
+};
+
+export const summarizePlan = (plan: ProjectDraftPlan) => ({
+    ...plan,
+    en: { ...plan.en, content: countBlocks(plan.en.content) },
+    es: { ...plan.es, content: countBlocks(plan.es.content) },
+    tags: {
+        reuse: plan.tags.reuse.map(({ id, name }) => ({ id, name })),
+        create: plan.tags.create,
+    },
+    cover:
+        plan.cover.source === "upload"
+            ? {
+                  source: plan.cover.source,
+                  filename: plan.cover.filename,
+                  mimetype: plan.cover.mimetype,
+                  bytes: plan.cover.data.length,
+              }
+            : plan.cover,
+});
 
 export const applyProjectDraft = async (
     payload: Payload,
@@ -170,47 +284,38 @@ export const applyProjectDraft = async (
 ): Promise<ProjectDraftResult> => {
     const fetchFn = deps?.fetch ?? fetch;
     const tagIds = plan.tags.reuse.map((tag) => tag.id);
-    const createdTags: string[] = [];
-
-    for (const name of plan.tags.create) {
-        const tag = await payload.create({
-            collection: "tags",
-            data: { name },
-        });
-        tagIds.push(tag.id);
-        createdTags.push(name);
-    }
-
-    // Newly created tags stay in the database if a later step fails.
-    // Pre-existing tags are never deleted.
+    const createdTags: { id: number; name: string }[] = [];
     let projectId: number | undefined;
     let mediaId: number | undefined;
-    try {
-        const source =
-            plan.cover.source === "file"
-                ? plan.cover.path
-                : plan.cover.url;
-        let data: Buffer;
-        if (plan.cover.source === "file") {
-            data = await readFile(source);
-        } else {
-            const response = await fetchFn(source);
-            if (!response.ok) {
-                throw new Error(
-                    `Failed to download cover image from ${source}: status ${response.status}`,
-                );
-            }
-            data = Buffer.from(await response.arrayBuffer());
-        }
 
-        const mimetype = detectMimeType(
-            data,
-            plan.cover.source === "file" ? path.basename(source) : undefined,
-        );
-        const filename =
-            plan.cover.source === "file"
-                ? path.basename(source)
-                : githubCoverFilename(source, mimetype);
+    const remove = async (
+        collection: "projects" | "media" | "tags",
+        id: number,
+    ): Promise<void> => {
+        try {
+            await payload.delete({ collection, id, overrideAccess: true });
+        } catch (err) {
+            payload.logger.error({
+                err,
+                msg: `Rollback left ${collection} ${id} behind`,
+            });
+        }
+    };
+
+    try {
+        const { data, mimetype, filename } =
+            plan.cover.source === "upload"
+                ? plan.cover
+                : await downloadCover(fetchFn, plan.cover.url);
+
+        for (const name of plan.tags.create) {
+            const tag = await payload.create({
+                collection: "tags",
+                data: { name },
+            });
+            tagIds.push(tag.id);
+            createdTags.push({ id: tag.id, name });
+        }
 
         const media = await payload.create({
             collection: "media",
@@ -259,30 +364,23 @@ export const applyProjectDraft = async (
         });
 
         const serverUrl =
-            process.env.NEXT_PUBLIC_SERVER_URL ?? "http://localhost:3000";
+            deps?.serverUrl ??
+            process.env.NEXT_PUBLIC_SERVER_URL ??
+            "http://localhost:3000";
         return {
             id: projectId,
             adminUrl: `${serverUrl}/admin/collections/projects/${projectId}`,
-            created: { tags: createdTags, mediaId },
+            created: { tags: createdTags.map((tag) => tag.name), mediaId },
         };
     } catch (error) {
         if (projectId !== undefined) {
-            await payload
-                .delete({
-                    collection: "projects",
-                    id: projectId,
-                    overrideAccess: true,
-                })
-                .catch(() => undefined);
+            await remove("projects", projectId);
         }
         if (mediaId !== undefined) {
-            await payload
-                .delete({
-                    collection: "media",
-                    id: mediaId,
-                    overrideAccess: true,
-                })
-                .catch(() => undefined);
+            await remove("media", mediaId);
+        }
+        for (const tag of createdTags) {
+            await remove("tags", tag.id);
         }
         throw error;
     }

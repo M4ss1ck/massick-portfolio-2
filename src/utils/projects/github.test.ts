@@ -94,4 +94,14 @@ describe("fetchRepoMetadata", () => {
             fetchRepoMetadata(fetchFn, "owner", "repo"),
         ).rejects.toThrow(/500/);
     });
+
+    it("reports an unreachable GitHub as an upstream failure", async () => {
+        const fetchFn = vi.fn<typeof fetch>(async () => {
+            throw new TypeError("fetch failed");
+        });
+
+        await expect(
+            fetchRepoMetadata(fetchFn, "owner", "repo"),
+        ).rejects.toMatchObject({ code: "upstream_failure", status: 502 });
+    });
 });

@@ -43,18 +43,67 @@ Open [http://localhost:3000](http://localhost:3000) with your browser to see the
 
 ## Adding a project
 
-Create a bilingual project draft from a GitHub repo:
+`POST /api/v1/projects` creates a bilingual project **draft** from a GitHub repo. Review and publish it from `/admin`; the response includes the draft's admin URL.
+
+Generate a key with `openssl rand -hex 32` and set it as `PROJECTS_API_KEY` on the server. Without it the endpoint answers 503. Set `GITHUB_TOKEN` too: unauthenticated GitHub requests are limited to 60 per hour, and private repos return 404.
+
+Preview first. `?dryRun=true` returns the plan and writes nothing:
 
 ```bash
-pnpm add-project https://github.com/owner/repo --en en.md --es es.md --dry-run
-# review the plan, then run the same command without --dry-run
+export API=http://localhost:3000 PROJECTS_API_KEY=your-key
+
+curl -sS "$API/api/v1/projects?dryRun=true" \
+  -H "Authorization: Bearer $PROJECTS_API_KEY" \
+  --form-string repoUrl=https://github.com/owner/repo \
+  -F en=@en.md \
+  -F es=@es.md
 ```
 
-`--en <file.md>` and `--es <file.md>` are required. Optional flags: `--en-title`, `--es-title`, `--en-description`, `--es-description`, `--demo`, `--tag` (repeatable), `--cover`, `--favorite`, `--date`, `--related` (repeatable), `--force`.
+Then create the draft, here with some optional fields:
 
-Set `GITHUB_TOKEN` in `.env` to raise the GitHub API limit; unauthenticated requests are limited to 60 per hour.
+```bash
+curl -sS "$API/api/v1/projects" \
+  -H "Authorization: Bearer $PROJECTS_API_KEY" \
+  --form-string repoUrl=https://github.com/owner/repo \
+  -F en=@en.md \
+  -F es=@es.md \
+  --form-string "esDescription=Una descripción corta" \
+  --form-string tag=CLI \
+  --form-string tag=TypeScript \
+  -F cover=@cover.png
+```
 
-The command creates a **draft**. Review it and publish it from `/admin`; the command prints the draft's admin URL. Run with `--dry-run` first to see the plan without writing anything.
+The body is `multipart/form-data`. Unknown fields are rejected.
+
+| Field                            | Default             | Notes                                                  |
+| -------------------------------- | ------------------- | ------------------------------------------------------ |
+| `repoUrl`                        | required            | `https://github.com/owner/repo`                        |
+| `en`, `es`                       | required            | Markdown, as a file or as text                         |
+| `enTitle`, `esTitle`             | repo name           |                                                        |
+| `enDescription`, `esDescription` | see notes           | English uses the repo description, Spanish stays empty |
+| `demo`                           | repo homepage       | http(s) URL                                            |
+| `tag`                            | none                | Repeatable, added to the repo topics                   |
+| `cover`                          | GitHub social image | PNG, JPEG, GIF or WebP, up to 4 MB                     |
+| `favorite`                       | `false`             | `true` or `false`                                      |
+| `date`                           | repo creation date  | `YYYY-MM-DD`                                           |
+| `related`                        | none                | Existing project ID, repeatable                        |
+| `force`                          | `false`             | `true` allows a second project with the same repo URL  |
+
+A created draft returns 201 with `{ "id", "adminUrl", "created": { "tags", "mediaId" } }`. Errors return `{ "error": { "code", "message" } }`:
+
+| Status | Code                     | Cause                                                     |
+| ------ | ------------------------ | --------------------------------------------------------- |
+| 400    | `invalid_request`        | Missing, malformed or unknown field                       |
+| 401    | `unauthorized`           | Missing or wrong key                                      |
+| 404    | `repo_not_found`         | Repo does not exist, or is private without `GITHUB_TOKEN` |
+| 409    | `duplicate_project`      | Repo URL already used; `existingIds` lists the projects   |
+| 413    | `cover_too_large`        | Cover over 4 MB, or whole body over 4.5 MB                |
+| 415    | `unsupported_media_type` | Cover is not a supported image, or body is not multipart  |
+| 500    | `internal_error`         | Unexpected failure, details in the server logs            |
+| 502    | `upstream_failure`       | GitHub failed or could not be reached                     |
+| 503    | `not_configured`         | `PROJECTS_API_KEY` is not set                             |
+
+On Vercel, bodies over 4.5 MB are rejected by the platform before reaching the app, so that 413 is not JSON.
 
 ## Deploy on Vercel
 
