@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SerializedEditorState } from "@payloadcms/richtext-lexical/lexical";
 import type { Payload } from "payload";
+import sharp from "sharp";
 import {
     createProjectDraft,
     planProjectDraft,
+    summarizePlan,
     type ProjectDraftInput,
 } from "./createProjectDraft";
 
@@ -29,7 +31,11 @@ const defaultMetadata = {
 };
 
 const createFakeFetch = (
-    options: { metadata?: Record<string, unknown>; apiStatus?: number } = {},
+    options: {
+        metadata?: Record<string, unknown>;
+        apiStatus?: number;
+        coverStatus?: number;
+    } = {},
 ) =>
     vi.fn<typeof fetch>(async (input) => {
         const url =
@@ -46,7 +52,7 @@ const createFakeFetch = (
         }
         if (url.startsWith("https://opengraph.githubassets.com/")) {
             return new Response(PNG_BYTES, {
-                status: 200,
+                status: options.coverStatus ?? 200,
                 headers: { "Content-Type": "image/png" },
             });
         }
@@ -58,6 +64,7 @@ type FakePayloadOptions = {
     existingTags?: { id: number; name: string }[];
     failOnEsUpdate?: Error;
     failOnProjectCreate?: Error;
+    failOnDelete?: Error;
 };
 
 const createFakePayload = (options: FakePayloadOptions = {}) => {
@@ -71,9 +78,18 @@ const createFakePayload = (options: FakePayloadOptions = {}) => {
 
     const payload = {
         config: {},
+        logger: { error: vi.fn() },
         find: vi.fn(async (args: AnyArgs) => {
             calls.find.push(args);
             if (args.collection === "projects") {
+                const where = args.where as { id?: { in: number[] } };
+                if (where.id) {
+                    return {
+                        docs: where.id.in
+                            .filter((id) => id < 100)
+                            .map((id) => ({ id })),
+                    };
+                }
                 return { docs: options.existingProjects ?? [] };
             }
             if (args.collection === "tags") {
@@ -110,6 +126,9 @@ const createFakePayload = (options: FakePayloadOptions = {}) => {
         }),
         delete: vi.fn(async (args: AnyArgs) => {
             calls.delete.push(args);
+            if (options.failOnDelete) {
+                throw options.failOnDelete;
+            }
             return { docs: [] };
         }),
     };
@@ -196,6 +215,7 @@ describe("planProjectDraft", () => {
         expect(calls.find[0]).toEqual({
             collection: "projects",
             where: { url: { equals: "https://github.com/owner/my-cool-app" } },
+            depth: 0,
             draft: true,
             overrideAccess: true,
         });
@@ -309,14 +329,19 @@ describe("planProjectDraft", () => {
         expect(custom.es.title).toBe("My Cool App");
     });
 
-    it("plans a local cover file without reading it and maps input overrides", async () => {
+    it("plans an uploaded cover from its bytes and maps input overrides", async () => {
         const { payload } = createFakePayload();
         const fetchFn = createFakeFetch();
+        const png = await sharp({
+            create: { width: 2, height: 2, channels: 3, background: "#fff" },
+        })
+            .png()
+            .toBuffer();
 
         const plan = await planProjectDraft(
             payload,
             baseInput({
-                coverImagePath: "/tmp/cover.png",
+                cover: { data: png, filename: "shot.jpg" },
                 demo: "https://demo.example.com",
                 publishedDate: "2025-05-06T00:00:00.000Z",
                 isFavorite: true,
@@ -325,12 +350,58 @@ describe("planProjectDraft", () => {
             { fetch: fetchFn, convertMarkdown: createFakeConvert() },
         );
 
-        expect(plan.cover).toEqual({ source: "file", path: "/tmp/cover.png" });
+        expect(plan.cover).toMatchObject({
+            source: "upload",
+            mimetype: "image/png",
+            filename: "shot.png",
+        });
+        expect(summarizePlan(plan).cover).toEqual({
+            source: "upload",
+            mimetype: "image/png",
+            filename: "shot.png",
+            bytes: png.length,
+        });
         expect(plan.demo).toBe("https://demo.example.com");
         expect(plan.publishedDate).toBe("2025-05-06T00:00:00.000Z");
         expect(plan.isFavorite).toBe(true);
         expect(plan.relatedProjectIds).toEqual([7, 8]);
         expect(fetchFn).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+        ["text named as a PNG", Buffer.from("hello")],
+        ["a PNG signature with a broken body", Buffer.from(PNG_BYTES)],
+    ])("rejects a cover that is %s", async (_name, data) => {
+        const { payload } = createFakePayload();
+
+        await expect(
+            planProjectDraft(
+                payload,
+                baseInput({ cover: { data, filename: "a.png" } }),
+                {
+                    fetch: createFakeFetch(),
+                    convertMarkdown: createFakeConvert(),
+                },
+            ),
+        ).rejects.toMatchObject({ code: "unsupported_media_type" });
+    });
+
+    it("rejects related projects that do not exist", async () => {
+        const { payload } = createFakePayload();
+
+        await expect(
+            planProjectDraft(
+                payload,
+                baseInput({ relatedProjectIds: [7, 999] }),
+                {
+                    fetch: createFakeFetch(),
+                    convertMarkdown: createFakeConvert(),
+                },
+            ),
+        ).rejects.toMatchObject({
+            code: "invalid_request",
+            message: "Related projects not found: 999",
+        });
     });
 });
 
@@ -493,7 +564,7 @@ describe("createProjectDraft", () => {
         expect(result.created.mediaId).toBe(601);
     });
 
-    it("rolls back project then media and rethrows the original error when the Spanish update fails", async () => {
+    it("rolls back project, media and new tags, and rethrows the original error when the Spanish update fails", async () => {
         const boom = new Error("spanish update failed");
         const { payload, calls } = createFakePayload({ failOnEsUpdate: boom });
 
@@ -513,7 +584,59 @@ describe("createProjectDraft", () => {
         expect(calls.delete).toEqual([
             { collection: "projects", id: 701, overrideAccess: true },
             { collection: "media", id: 601, overrideAccess: true },
+            { collection: "tags", id: 501, overrideAccess: true },
         ]);
+    });
+
+    it("keeps the original error and logs when the rollback itself fails", async () => {
+        const boom = new Error("spanish update failed");
+        const { payload, calls } = createFakePayload({
+            failOnEsUpdate: boom,
+            failOnDelete: new Error("delete failed"),
+        });
+
+        await expect(
+            createProjectDraft(payload, baseInput({ tags: ["New Tag"] }), {
+                fetch: createFakeFetch({
+                    metadata: { ...defaultMetadata, topics: [] },
+                }),
+                convertMarkdown: createFakeConvert(),
+            }),
+        ).rejects.toBe(boom);
+
+        expect(calls.delete).toHaveLength(3);
+        expect(payload.logger.error).toHaveBeenCalledTimes(3);
+    });
+
+    it("writes nothing when the GitHub cover cannot be downloaded", async () => {
+        const { payload, calls } = createFakePayload();
+
+        await expect(
+            createProjectDraft(payload, baseInput(), {
+                fetch: createFakeFetch({ coverStatus: 500 }),
+                convertMarkdown: createFakeConvert(),
+            }),
+        ).rejects.toMatchObject({ code: "upstream_failure" });
+
+        expect(calls.create).toEqual([]);
+    });
+
+    it("never deletes a reused tag", async () => {
+        const { payload, calls } = createFakePayload({
+            existingTags: [{ id: 1, name: "React" }],
+            failOnProjectCreate: new Error("boom"),
+        });
+
+        await expect(
+            createProjectDraft(payload, baseInput(), {
+                fetch: createFakeFetch({
+                    metadata: { ...defaultMetadata, topics: ["react"] },
+                }),
+                convertMarkdown: createFakeConvert(),
+            }),
+        ).rejects.toThrow("boom");
+
+        expect(findCreate(calls.delete, "tags")).toBeUndefined();
     });
 
     it("deletes the media and rethrows when creating the project fails", async () => {

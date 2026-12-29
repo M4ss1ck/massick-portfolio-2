@@ -1,3 +1,5 @@
+import { ProjectDraftError } from "./errors";
+
 export type RepoMetadata = {
     name: string;
     description: string | null;
@@ -20,22 +22,34 @@ export const fetchRepoMetadata = async (
         headers.Authorization = `Bearer ${token}`;
     }
 
-    const response = await fetchFn(
-        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
-        {
-            method: "GET",
-            headers,
-        },
-    );
+    let response: Response;
+    try {
+        response = await fetchFn(
+            `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+            {
+                method: "GET",
+                headers,
+                signal: AbortSignal.timeout(15_000),
+            },
+        );
+    } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new ProjectDraftError(
+            "upstream_failure",
+            `GitHub API request for ${owner}/${repo} failed: ${reason}`,
+        );
+    }
 
     if (response.status === 404) {
-        throw new Error(
+        throw new ProjectDraftError(
+            "repo_not_found",
             `GitHub repo ${owner}/${repo} not found or private: set GITHUB_TOKEN`,
         );
     }
 
     if (!response.ok) {
-        throw new Error(
+        throw new ProjectDraftError(
+            "upstream_failure",
             `GitHub API request for ${owner}/${repo} failed with status ${response.status}`,
         );
     }

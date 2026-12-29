@@ -17,15 +17,7 @@ const asciiAt = (data: Uint8Array, offset: number, text: string): boolean => {
     return true;
 };
 
-const MIME_BY_EXTENSION: Record<string, string> = {
-    ".gif": "image/gif",
-    ".jpeg": "image/jpeg",
-    ".jpg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-};
-
-export const detectMimeType = (data: Uint8Array, filename?: string): string => {
+export const detectMimeType = (data: Uint8Array): string | undefined => {
     if (startsWithBytes(data, PNG_SIGNATURE)) {
         return "image/png";
     }
@@ -38,19 +30,5 @@ export const detectMimeType = (data: Uint8Array, filename?: string): string => {
     if (asciiAt(data, 0, "RIFF") && asciiAt(data, 8, "WEBP")) {
         return "image/webp";
     }
-
-    if (filename) {
-        const dotIndex = filename.lastIndexOf(".");
-        const extension =
-            dotIndex >= 0 ? filename.slice(dotIndex).toLowerCase() : "";
-        const byExtension = MIME_BY_EXTENSION[extension];
-        if (byExtension) {
-            return byExtension;
-        }
-    }
-
-    const label = filename ? ` for "${filename}"` : "";
-    throw new Error(
-        `Could not detect image type${label}: expected PNG, JPEG, GIF or WebP`,
-    );
+    return undefined;
 };
